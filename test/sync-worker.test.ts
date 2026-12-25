@@ -1,0 +1,667 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { exportJWK, generateKeyPair, SignJWT, type JSONWebKeySet } from "jose";
+import { getPlatformProxy, unstable_splitSqlQuery } from "wrangler";
+import { createSyncApp } from "../src/app";
+import {
+  MAX_INLINE_BLOB_BYTES,
+  SYNC_AUDIENCE_PREFIX,
+  SYNC_PROTOCOL_VERSION,
+} from "../src/constants";
+import type { Env } from "../src/types";
+
+function sha256(content: string | Uint8Array): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+async function createTestHarness(
+  t: test.TestContext,
+  options: { mode?: "byod" | "official"; ownerUserId?: string; shards?: number } = {},
+) {
+  const dir = await mkdtemp(join(tmpdir(), "vein-d1-sync-test-"));
+  const shardCount = options.shards ?? 1;
+  const d1Databases =
+    options.mode === "official"
+      ? Array.from({ length: shardCount }, (_, idx) => ({
+          binding: `DB_SHARD_${idx}`,
+          database_name: `shard_${idx}`,
+          database_id: randomUUID(),
+        }))
+      : [
+          {
+            binding: "DB",
+            database_name: "byod_db",
+            database_id: randomUUID(),
+          },
+        ];
+
+  const configPath = join(dir, "wrangler.json");
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      name: "vein-sync-test",
+      compatibility_date: "2026-01-01",
+      d1_databases: d1Databases,
+    }),
+  );
+
+  const platform = await getPlatformProxy<Env>({ configPath, persist: false });
+  t.after(async () => {
+    await platform.dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const migrationSql = await readFile("migrations/0001_init.sql", "utf8");
+  const statements = unstable_splitSqlQuery(migrationSql);
+  const dbs: D1Database[] =
+    options.mode === "official"
+      ? Array.from({ length: shardCount }, (_, idx) => {
+          const db = platform.env[`DB_SHARD_${idx}` as keyof Env] as D1Database;
+          return db;
+        })
+      : [platform.env.DB!];
+
+  for (const db of dbs) {
+    for (const stmt of statements) {
+      await db.prepare(stmt).run();
+    }
+  }
+
+  const { privateKey, publicKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  const jwk = await exportJWK(publicKey);
+  jwk.kid = "test-key-1";
+  jwk.alg = "EdDSA";
+  const jwks: JSONWebKeySet = { keys: [jwk] };
+  const issuer = "https://auth.angoren.com";
+  const origin =
+    options.mode === "official"
+      ? "https://sync.angoren.com"
+      : "https://my-vein.alice.workers.dev";
+
+  const env: Env = {
+    ...platform.env,
+    SYNC_MODE: options.mode ?? "byod",
+    OWNER_USER_ID: options.ownerUserId ?? "user_alice",
+    AUTH_JWT_ISSUER: issuer,
+    SYNC_PUBLIC_ORIGIN: origin,
+    TEST_LOCAL_JWKS: jwks,
+  };
+
+  const signToken = async (
+    sub: string,
+    targetOrigin = origin,
+    scope = "sync",
+  ) => {
+    return new SignJWT({ scope })
+      .setProtectedHeader({ alg: "EdDSA", kid: "test-key-1" })
+      .setIssuer(issuer)
+      .setSubject(sub)
+      .setAudience(`${SYNC_AUDIENCE_PREFIX}${targetOrigin}`)
+      .setIssuedAt()
+      .setExpirationTime("15m")
+      .sign(privateKey);
+  };
+
+  const app = createSyncApp();
+  const req = async (
+    path: string,
+    init: RequestInit & { token?: string; deviceId?: string; workspaceId?: string } = {},
+  ) => {
+    const headers = new Headers(init.headers);
+    if (init.token) headers.set("authorization", `Bearer ${init.token}`);
+    headers.set("x-vein-sync-protocol", String(SYNC_PROTOCOL_VERSION));
+    headers.set("x-vein-device-id", init.deviceId ?? "macbook-1");
+    headers.set("x-vein-workspace-id", init.workspaceId ?? "default");
+    return app.request(`${origin}${path}`, { ...init, headers }, env);
+  };
+
+  return { app, env, dbs, origin, signToken, req };
+}
+
+test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent retries, and pull pagination", async (t) => {
+  const h = await createTestHarness(t, { mode: "byod", ownerUserId: "user_alice" });
+  const aliceToken = await h.signToken("user_alice");
+  const bobToken = await h.signToken("user_bob");
+  const wrongAudToken = await h.signToken("user_alice", "https://sync.angoren.com");
+
+  // 1. Rejects wrong audience (prevents cross-origin replay) and wrong BYOD owner.
+  assert.equal((await h.req("/v1/sync/handshake", { token: wrongAudToken })).status, 401);
+  assert.equal((await h.req("/v1/sync/handshake", { token: bobToken })).status, 403);
+
+  // 2. Handshake succeeds for owner.
+  const hs = await h.req("/v1/sync/handshake", { token: aliceToken });
+  assert.equal(hs.status, 200);
+  const hsJson = (await hs.json()) as {
+    mode: string;
+    latest_seq: number;
+    capabilities: { blob_store: string };
+  };
+  assert.equal(hsJson.mode, "byod");
+  assert.equal(hsJson.latest_seq, 0);
+  assert.equal(hsJson.capabilities.blob_store, "d1_inline_bounded");
+
+  // 3. Inline blob SHA-256 verification and upload.
+  const bodyMarkdown = "# Morning Espresso\n\nFirst shot of the day.";
+  const bodyId = sha256(bodyMarkdown);
+
+  // Pushing metadata before uploading required resource fails with 409 MISSING_RESOURCES.
+  const pushMissingRes = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-create-v1",
+          entity_type: "article_version",
+          entity_id: "art-1:1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({ id: "ver-1", article_id: "art-1", revision: 1, body_resource_id: bodyId }),
+        },
+      ],
+    }),
+  });
+  assert.equal(pushMissingRes.status, 409);
+
+  // Wrong digest is rejected.
+  const badDigest = await h.req(`/v1/blobs/${bodyId}`, {
+    method: "PUT",
+    token: aliceToken,
+    headers: { "content-type": "text/markdown" },
+    body: "tampered content",
+  });
+  assert.equal(badDigest.status, 400);
+
+  // Oversized inline blob is rejected with 413.
+  const huge = new Uint8Array(MAX_INLINE_BLOB_BYTES + 1);
+  const hugeId = sha256(huge);
+  const tooBig = await h.req(`/v1/blobs/${hugeId}`, {
+    method: "PUT",
+    token: aliceToken,
+    headers: { "content-type": "text/plain" },
+    body: huge,
+  });
+  assert.equal(tooBig.status, 413);
+
+  // Valid inline blob upload + download round-trip.
+  const putOk = await h.req(`/v1/blobs/${bodyId}`, {
+    method: "PUT",
+    token: aliceToken,
+    headers: { "content-type": "text/markdown" },
+    body: bodyMarkdown,
+  });
+  assert.equal(putOk.status, 200);
+
+  const gotBlob = await h.req(`/v1/blobs/${bodyId}`, { token: aliceToken });
+  assert.equal(gotBlob.status, 200);
+  assert.equal(await gotBlob.text(), bodyMarkdown);
+
+  // Hybrid vein_r2 external registration works for large files on BYOD D1.
+  const pdfId = sha256("fake-pdf-bytes");
+  const regOk = await h.req("/v1/blobs/register", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      resource_id: pdfId,
+      byte_size: 2_000_000,
+      storage_mode: "vein_r2",
+      object_key: `user_alice/default/${pdfId.slice(0, 16)}.pdf`,
+    }),
+  });
+  assert.equal(regOk.status, 200);
+
+  // 4. Push article_content (create) + article_management (dual revision line!) + conversation_message.
+  const push1 = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-content-1",
+          entity_type: "article_content",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({ current_version_id: "ver-1", word_count: 10, body_resource_id: bodyId }),
+        },
+        {
+          mutation_id: "mut-art-mgmt-1",
+          entity_type: "article_management",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({ project_id: "prj-1", management_state: "active" }),
+        },
+        {
+          mutation_id: "mut-conv-msg-1",
+          entity_type: "conversation_message",
+          entity_id: "conv-1:msg-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [pdfId],
+          payload_json: JSON.stringify({ role: "user", text: "Check attached PDF", attachment_resource_id: pdfId }),
+        },
+      ],
+    }),
+  });
+  assert.equal(push1.status, 200);
+  const push1Json = (await push1.json()) as {
+    results: Array<{ mutation_id: string; status: string; committed_revision?: number }>;
+    next_cursor?: unknown;
+  };
+  // Push response MUST NOT contain next_cursor.
+  assert.equal(push1Json.next_cursor, undefined);
+  assert.equal(push1Json.results.length, 3);
+  for (const r of push1Json.results) {
+    assert.equal(r.status, "applied");
+    assert.equal(r.committed_revision, 1);
+  }
+
+  // 5. Device B updates article_content (rev 1 -> 2), then Device A tries stale rev 1 -> conflict!
+  const push2 = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "iphone-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-content-2-iphone",
+          entity_type: "article_content",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 1,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({ current_version_id: "ver-2-iphone", word_count: 20 }),
+        },
+      ],
+    }),
+  });
+  const push2Json = (await push2.json()) as {
+    results: Array<{ status: string; committed_revision?: number }>;
+  };
+  assert.equal(push2Json.results[0].status, "applied");
+  assert.equal(push2Json.results[0].committed_revision, 2);
+
+  // Network timeout retry of Device A's ORIGINAL mutation (mut-art-content-1) AFTER rev 2 exists
+  // MUST still return the original 'applied' receipt (rev 1), NOT a false conflict!
+  const retryOriginal = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-content-1",
+          entity_type: "article_content",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({ current_version_id: "ver-1", word_count: 10, body_resource_id: bodyId }),
+        },
+      ],
+    }),
+  });
+  const retryJson = (await retryOriginal.json()) as {
+    results: Array<{ status: string; committed_revision?: number }>;
+  };
+  assert.equal(retryJson.results[0].status, "applied");
+  assert.equal(retryJson.results[0].committed_revision, 1);
+
+  // Genuine stale concurrent write from Device A (new mutation_id, base_revision = 1) -> conflict with server_record!
+  const conflictPush = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-content-2-macbook",
+          entity_type: "article_content",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 1,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({ current_version_id: "ver-2-macbook", word_count: 25 }),
+        },
+      ],
+    }),
+  });
+  const conflictJson = (await conflictPush.json()) as {
+    results: Array<{
+      status: string;
+      server_record: { revision: number; payload_json: string };
+    }>;
+  };
+  assert.equal(conflictJson.results[0].status, "conflict");
+  assert.equal(conflictJson.results[0].server_record.revision, 2);
+  assert.ok(conflictJson.results[0].server_record.payload_json.includes("ver-2-iphone"));
+
+  // Meanwhile, Device A updating article_management (rev 1 -> 2) succeeds with ZERO false conflict!
+  const mgmtPush = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-mgmt-2",
+          entity_type: "article_management",
+          entity_id: "art-1",
+          op: "upsert",
+          base_revision: 1,
+          required_resources: [],
+          payload_json: JSON.stringify({ project_id: "prj-2", management_state: "archived" }),
+        },
+      ],
+    }),
+  });
+  assert.equal(
+    ((await mgmtPush.json()) as { results: Array<{ status: string }> }).results[0].status,
+    "applied",
+  );
+
+  // 6. Paginated Pull returns all compacted latest entities with zero skips and includes resource descriptors.
+  const page1 = await h.req("/v1/sync/pull?cursor=0&limit=2", { token: aliceToken });
+  assert.equal(page1.status, 200);
+  const p1 = (await page1.json()) as {
+    changes: Array<{ entity_type: string; entity_id: string; sync_seq: number }>;
+    resources: Record<string, { storage_mode: string }>;
+    next_cursor: number;
+    has_more: boolean;
+  };
+  assert.equal(p1.changes.length, 2);
+  assert.equal(p1.has_more, true);
+
+  const page2 = await h.req(`/v1/sync/pull?cursor=${p1.next_cursor}&limit=2`, {
+    token: aliceToken,
+  });
+  const p2 = (await page2.json()) as {
+    changes: Array<{ entity_type: string; entity_id: string; sync_seq: number }>;
+    resources: Record<string, { storage_mode: string }>;
+    next_cursor: number;
+    has_more: boolean;
+  };
+  assert.equal(p2.changes.length, 1);
+  assert.equal(p2.has_more, false);
+
+  const allKeys = new Set(
+    [...p1.changes, ...p2.changes].map((c) => `${c.entity_type}:${c.entity_id}`),
+  );
+  assert.deepEqual(
+    allKeys,
+    new Set([
+      "article_content:art-1",
+      "article_management:art-1",
+      "conversation_message:conv-1:msg-1",
+    ]),
+  );
+  const allResources = { ...p1.resources, ...p2.resources };
+  assert.equal(allResources[pdfId]?.storage_mode, "vein_r2");
+
+  // 7. Stale cursor below min_valid_seq returns 410 CURSOR_EXPIRED.
+  await h.dbs[0]
+    .prepare("UPDATE sync_workspaces SET min_valid_seq = 100 WHERE user_id = 'user_alice'")
+    .run();
+  const expired = await h.req("/v1/sync/pull?cursor=1&limit=10", { token: aliceToken });
+  assert.equal(expired.status, 410);
+});
+
+test("Official sharded mode isolates multiple users across static D1 shards", async (t) => {
+  const h = await createTestHarness(t, { mode: "official", shards: 4 });
+  const aliceToken = await h.signToken("user_alice");
+  const bobToken = await h.signToken("user_bob");
+
+  const alicePush = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-alice-proj-1",
+          entity_type: "project",
+          entity_id: "prj-shared-id",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({ name: "Alice Project" }),
+        },
+      ],
+    }),
+  });
+  assert.equal(alicePush.status, 200);
+
+  // Bob pulling sees 0 changes (complete tenant isolation).
+  const bobPull = await h.req("/v1/sync/pull?cursor=0&limit=50", { token: bobToken });
+  assert.equal(bobPull.status, 200);
+  const bobJson = (await bobPull.json()) as { changes: unknown[] };
+  assert.equal(bobJson.changes.length, 0);
+
+  // Alice pulling sees her project.
+  const alicePull = await h.req("/v1/sync/pull?cursor=0&limit=50", { token: aliceToken });
+  const aliceJson = (await alicePull.json()) as {
+    changes: Array<{ entity_id: string; payload_json: string }>;
+  };
+  assert.equal(aliceJson.changes.length, 1);
+  assert.ok(aliceJson.changes[0].payload_json.includes("Alice Project"));
+});
+
+test("BYOD mode without OWNER_USER_ID locks automatically to first handshake user", async (t) => {
+  const h = await createTestHarness(t, { mode: "byod", ownerUserId: "" });
+  const aliceToken = await h.signToken("user_alice");
+  const bobToken = await h.signToken("user_bob");
+
+  // Unclaimed endpoint rejects non-handshake calls.
+  const unclaimedPull = await h.req("/v1/sync/pull?cursor=0&limit=10", { token: bobToken });
+  assert.equal(unclaimedPull.status, 403);
+
+  // First handshake claims ownership atomically for Alice.
+  const aliceHandshake = await h.req("/v1/sync/handshake", { token: aliceToken });
+  assert.equal(aliceHandshake.status, 200);
+
+  // Bob is permanently rejected on handshake and pull.
+  const bobHandshake = await h.req("/v1/sync/handshake", { token: bobToken });
+  assert.equal(bobHandshake.status, 403);
+  const bobPull = await h.req("/v1/sync/pull?cursor=0&limit=10", { token: bobToken });
+  assert.equal(bobPull.status, 403);
+
+  // Alice can pull freely.
+  const alicePull = await h.req("/v1/sync/pull?cursor=0&limit=10", { token: aliceToken });
+  assert.equal(alicePull.status, 200);
+});
+
+test("Push triggers SyncHub Durable Object broadcast with latest_seq and originDeviceId", async (t) => {
+  const h = await createTestHarness(t, { mode: "byod", ownerUserId: "user_alice" });
+  const broadcasts: Array<{ hubName: string; latestSeq: number; originDeviceId: string }> = [];
+  h.env.SYNC_HUB = {
+    getByName(name: string) {
+      return {
+        async broadcast(latestSeq: number, originDeviceId: string) {
+          broadcasts.push({ hubName: name, latestSeq, originDeviceId });
+        },
+        async fetch() {
+          return new Response("ok");
+        },
+      };
+    },
+  } as unknown as Env["SYNC_HUB"];
+
+  const aliceToken = await h.signToken("user_alice");
+  const hs = await h.req("/v1/sync/handshake", { token: aliceToken });
+  assert.equal(hs.status, 200);
+  const hsJson = (await hs.json()) as { capabilities: { realtime: boolean } };
+  assert.equal(hsJson.capabilities.realtime, true);
+
+  const pushRes = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-pro",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-broadcast-1",
+          entity_type: "project",
+          entity_id: "prj-broadcast",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({ name: "Broadcast Test" }),
+        },
+      ],
+    }),
+  });
+  assert.equal(pushRes.status, 200);
+  assert.equal(broadcasts.length, 1);
+  assert.equal(broadcasts[0].hubName, `${sha256("user_alice")}:default`);
+  assert.equal(broadcasts[0].latestSeq, 1);
+  assert.equal(broadcasts[0].originDeviceId, "macbook-pro");
+});
+
+test("R2-bound endpoint routes small text to D1 (readable in v_articles) and binaries to short R2 keys", async (t) => {
+  const h = await createTestHarness(t, { mode: "official" });
+  const r2Objects = new Map<string, { bytes: Uint8Array; contentType?: string }>();
+  h.env.BLOBS = {
+    async put(key: string, value: ArrayBuffer | Uint8Array, opts?: { httpMetadata?: { contentType?: string } }) {
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      r2Objects.set(key, { bytes, contentType: opts?.httpMetadata?.contentType });
+      return { key, size: bytes.byteLength };
+    },
+    async get(key: string) {
+      const found = r2Objects.get(key);
+      if (!found) return null;
+      return { body: new Response(found.bytes).body, size: found.bytes.byteLength };
+    },
+    async head(key: string) {
+      const found = r2Objects.get(key);
+      if (!found) return null;
+      return { key, size: found.bytes.byteLength };
+    },
+  } as unknown as Env["BLOBS"];
+
+  const aliceToken = await h.signToken("user_alice");
+  const bodyMarkdown = "# 我很厉害\n\n测试正文内容。";
+  const bodyId = sha256(bodyMarkdown);
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const pngId = sha256(pngBytes);
+
+  // Check classifies text as inline_resources and binary as R2 upload_required.
+  const checkRes = await h.req("/v1/blobs/check", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      resources: [
+        { resource_id: bodyId, byte_size: Buffer.byteLength(bodyMarkdown), mime_type: "text/markdown" },
+        { resource_id: pngId, byte_size: pngBytes.byteLength, mime_type: "image/png" },
+      ],
+    }),
+  });
+  assert.equal(checkRes.status, 200);
+  const checkJson = (await checkRes.json()) as {
+    upload_required: string[];
+    inline_resources: string[];
+    metadata_only: string[];
+  };
+  assert.deepEqual(checkJson.upload_required, [bodyId, pngId]);
+  assert.deepEqual(checkJson.inline_resources, [bodyId]);
+  assert.deepEqual(checkJson.metadata_only, []);
+
+  // Upload Markdown -> lands in D1 inline, NOT R2.
+  const putMd = await h.req(`/v1/blobs/${bodyId}`, {
+    method: "PUT",
+    token: aliceToken,
+    headers: { "content-type": "text/markdown; charset=utf-8" },
+    body: bodyMarkdown,
+  });
+  assert.equal(putMd.status, 200);
+  const putMdJson = (await putMd.json()) as { storage_mode: string };
+  assert.equal(putMdJson.storage_mode, "d1_inline");
+  assert.equal(r2Objects.size, 0);
+
+  // Upload PNG -> lands in R2 under short readable key user_alice/default/<16-hex>.png.
+  const putPng = await h.req(`/v1/blobs/${pngId}`, {
+    method: "PUT",
+    token: aliceToken,
+    headers: { "content-type": "image/png" },
+    body: pngBytes,
+  });
+  assert.equal(putPng.status, 200);
+  const putPngJson = (await putPng.json()) as { storage_mode: string; object_key: string };
+  const expectedKey = `user_alice/default/${pngId.slice(0, 16)}.png`;
+  assert.equal(putPngJson.storage_mode, "vein_r2");
+  assert.equal(putPngJson.object_key, expectedKey);
+  assert.equal(r2Objects.get(expectedKey)?.contentType, "image/png");
+
+  // Push article_version + article_content and verify v_articles renders title + body_markdown.
+  const pushRes = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-art-ver-1",
+          entity_type: "article_version",
+          entity_id: "art-readable:1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({
+            id: "ver-readable-1",
+            article_id: "art-readable",
+            revision: 1,
+            title: "我很厉害",
+            summary: "短文摘要",
+            body_resource_id: bodyId,
+          }),
+        },
+        {
+          mutation_id: "mut-art-content-1",
+          entity_type: "article_content",
+          entity_id: "art-readable",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [bodyId],
+          payload_json: JSON.stringify({
+            id: "art-readable",
+            current_version_id: "ver-readable-1",
+            current_revision: 1,
+            word_count: 12,
+          }),
+        },
+      ],
+    }),
+  });
+  assert.equal(pushRes.status, 200);
+
+  const row = await h.dbs[0]
+    .prepare(`SELECT title, summary, word_count, body_markdown FROM v_articles WHERE article_id = ?`)
+    .bind("art-readable")
+    .first<{ title: string; summary: string; word_count: number; body_markdown: string }>();
+  assert.equal(row?.title, "我很厉害");
+  assert.equal(row?.summary, "短文摘要");
+  assert.equal(row?.word_count, 12);
+  assert.equal(row?.body_markdown, bodyMarkdown);
+
+  // Downloading PNG from R2 returns exact bytes.
+  const gotPng = await h.req(`/v1/blobs/${pngId}`, { token: aliceToken });
+  assert.equal(gotPng.status, 200);
+  assert.deepEqual(new Uint8Array(await gotPng.arrayBuffer()), pngBytes);
+});

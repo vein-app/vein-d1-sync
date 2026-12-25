@@ -1,0 +1,31 @@
+name = "vein-sync"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[vars]
+SYNC_MODE = "byod"
+AUTH_JWT_ISSUER = "https://auth.angoren.com"
+AUTH_JWKS_URL = "https://auth.angoren.com/api/auth/jwks"
+# Optional: leave unset to lock automatically to the first Vein account that connects.
+# OWNER_USER_ID = ""
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vein-sync"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncHub"]
+
+# Optional: Uncomment if you want to store large files in your own Cloudflare R2 bucket.
+# Otherwise, small text/JSON payloads stay in D1 and large files can use Vein Private R2 automatically.
+# [[r2_buckets]]
+# binding = "BLOBS"
+# bucket_name = "vein-sync-blobs"

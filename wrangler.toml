@@ -1,0 +1,24 @@
+name = "vein-sync"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["global_fetch_strictly_public"]
+
+[vars]
+SYNC_MODE = "byod"
+AUTH_JWT_ISSUER = "https://auth.angoren.com"
+AUTH_JWKS_URL = "https://auth.angoren.com/api/auth/jwks"
+OWNER_USER_ID = ""
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vein-sync"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncHub"]
