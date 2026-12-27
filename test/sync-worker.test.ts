@@ -157,12 +157,12 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
       mutations: [
         {
           mutation_id: "mut-create-v1",
-          entity_type: "article_version",
-          entity_id: "art-1:1",
+          entity_type: "content_version",
+          entity_id: "cnt-1:1",
           op: "upsert",
           base_revision: 0,
           required_resources: [bodyId],
-          payload_json: JSON.stringify({ id: "ver-1", article_id: "art-1", revision: 1, body_resource_id: bodyId }),
+          payload_json: JSON.stringify({ id: "ver-1", content_id: "cnt-1", revision: 1, body_resource_id: bodyId }),
         },
       ],
     }),
@@ -217,7 +217,7 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
   });
   assert.equal(regOk.status, 200);
 
-  // 4. Push article_content (create) + article_management (dual revision line!) + conversation_message.
+  // 4. Push content (create) + content_management (dual revision line!) + thread_message.
   const push1 = await h.req("/v1/sync/push", {
     method: "POST",
     token: aliceToken,
@@ -226,27 +226,34 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-content-1",
-          entity_type: "article_content",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-1",
+          entity_type: "content",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 0,
           required_resources: [bodyId],
-          payload_json: JSON.stringify({ current_version_id: "ver-1", word_count: 10, body_resource_id: bodyId }),
+          payload_json: JSON.stringify({
+            id: "cnt-1",
+            media_kind: "document",
+            title: "First draft",
+            word_count: 10,
+            body_resource_id: bodyId,
+            document: { current_version_id: "ver-1", summary: "" },
+          }),
         },
         {
-          mutation_id: "mut-art-mgmt-1",
-          entity_type: "article_management",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-mgmt-1",
+          entity_type: "content_management",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 0,
           required_resources: [],
           payload_json: JSON.stringify({ project_id: "prj-1", management_state: "active" }),
         },
         {
-          mutation_id: "mut-conv-msg-1",
-          entity_type: "conversation_message",
-          entity_id: "conv-1:msg-1",
+          mutation_id: "mut-thread-msg-1",
+          entity_type: "thread_message",
+          entity_id: "thread-1:msg-1",
           op: "upsert",
           base_revision: 0,
           required_resources: [pdfId],
@@ -268,7 +275,7 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     assert.equal(r.committed_revision, 1);
   }
 
-  // 5. Device B updates article_content (rev 1 -> 2), then Device A tries stale rev 1 -> conflict!
+  // 5. Device B updates content (rev 1 -> 2), then Device A tries stale rev 1 -> conflict!
   const push2 = await h.req("/v1/sync/push", {
     method: "POST",
     token: aliceToken,
@@ -277,13 +284,13 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-content-2-iphone",
-          entity_type: "article_content",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-2-iphone",
+          entity_type: "content",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 1,
           required_resources: [bodyId],
-          payload_json: JSON.stringify({ current_version_id: "ver-2-iphone", word_count: 20 }),
+          payload_json: JSON.stringify({ document: { current_version_id: "ver-2-iphone" }, word_count: 20 }),
         },
       ],
     }),
@@ -294,7 +301,7 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
   assert.equal(push2Json.results[0].status, "applied");
   assert.equal(push2Json.results[0].committed_revision, 2);
 
-  // Network timeout retry of Device A's ORIGINAL mutation (mut-art-content-1) AFTER rev 2 exists
+  // Network timeout retry of Device A's ORIGINAL mutation (mut-cnt-1) AFTER rev 2 exists
   // MUST still return the original 'applied' receipt (rev 1), NOT a false conflict!
   const retryOriginal = await h.req("/v1/sync/push", {
     method: "POST",
@@ -304,13 +311,20 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-content-1",
-          entity_type: "article_content",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-1",
+          entity_type: "content",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 0,
           required_resources: [bodyId],
-          payload_json: JSON.stringify({ current_version_id: "ver-1", word_count: 10, body_resource_id: bodyId }),
+          payload_json: JSON.stringify({
+            id: "cnt-1",
+            media_kind: "document",
+            title: "First draft",
+            word_count: 10,
+            body_resource_id: bodyId,
+            document: { current_version_id: "ver-1", summary: "" },
+          }),
         },
       ],
     }),
@@ -330,13 +344,13 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-content-2-macbook",
-          entity_type: "article_content",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-2-macbook",
+          entity_type: "content",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 1,
           required_resources: [bodyId],
-          payload_json: JSON.stringify({ current_version_id: "ver-2-macbook", word_count: 25 }),
+          payload_json: JSON.stringify({ document: { current_version_id: "ver-2-macbook" }, word_count: 25 }),
         },
       ],
     }),
@@ -351,7 +365,7 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
   assert.equal(conflictJson.results[0].server_record.revision, 2);
   assert.ok(conflictJson.results[0].server_record.payload_json.includes("ver-2-iphone"));
 
-  // Meanwhile, Device A updating article_management (rev 1 -> 2) succeeds with ZERO false conflict!
+  // Meanwhile, Device A updating content_management (rev 1 -> 2) succeeds with ZERO false conflict!
   const mgmtPush = await h.req("/v1/sync/push", {
     method: "POST",
     token: aliceToken,
@@ -360,9 +374,9 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-mgmt-2",
-          entity_type: "article_management",
-          entity_id: "art-1",
+          mutation_id: "mut-cnt-mgmt-2",
+          entity_type: "content_management",
+          entity_id: "cnt-1",
           op: "upsert",
           base_revision: 1,
           required_resources: [],
@@ -406,9 +420,9 @@ test("BYOD handshake, audience isolation, owner check, atomic CAS, idempotent re
   assert.deepEqual(
     allKeys,
     new Set([
-      "article_content:art-1",
-      "article_management:art-1",
-      "conversation_message:conv-1:msg-1",
+      "content:cnt-1",
+      "content_management:cnt-1",
+      "thread_message:thread-1:msg-1",
     ]),
   );
   const allResources = { ...p1.resources, ...p2.resources };
@@ -534,7 +548,7 @@ test("Push triggers SyncHub Durable Object broadcast with latest_seq and originD
   assert.equal(broadcasts[0].originDeviceId, "macbook-pro");
 });
 
-test("R2-bound endpoint routes small text to D1 (readable in v_articles) and binaries to short R2 keys", async (t) => {
+test("R2-bound endpoint routes small text to D1 (readable in v_contents) and binaries to short R2 keys", async (t) => {
   const h = await createTestHarness(t, { mode: "official" });
   const r2Objects = new Map<string, { bytes: Uint8Array; contentType?: string }>();
   h.env.BLOBS = {
@@ -609,7 +623,7 @@ test("R2-bound endpoint routes small text to D1 (readable in v_articles) and bin
   assert.equal(putPngJson.object_key, expectedKey);
   assert.equal(r2Objects.get(expectedKey)?.contentType, "image/png");
 
-  // Push article_version + article_content and verify v_articles renders title + body_markdown.
+  // Push content_version + content and verify v_contents renders title + body_markdown.
   const pushRes = await h.req("/v1/sync/push", {
     method: "POST",
     token: aliceToken,
@@ -617,15 +631,15 @@ test("R2-bound endpoint routes small text to D1 (readable in v_articles) and bin
     body: JSON.stringify({
       mutations: [
         {
-          mutation_id: "mut-art-ver-1",
-          entity_type: "article_version",
-          entity_id: "art-readable:1",
+          mutation_id: "mut-cnt-ver-1",
+          entity_type: "content_version",
+          entity_id: "cnt-readable:1",
           op: "upsert",
           base_revision: 0,
           required_resources: [bodyId],
           payload_json: JSON.stringify({
             id: "ver-readable-1",
-            article_id: "art-readable",
+            content_id: "cnt-readable",
             revision: 1,
             title: "我很厉害",
             summary: "短文摘要",
@@ -633,17 +647,23 @@ test("R2-bound endpoint routes small text to D1 (readable in v_articles) and bin
           }),
         },
         {
-          mutation_id: "mut-art-content-1",
-          entity_type: "article_content",
-          entity_id: "art-readable",
+          mutation_id: "mut-cnt-readable-1",
+          entity_type: "content",
+          entity_id: "cnt-readable",
           op: "upsert",
           base_revision: 0,
           required_resources: [bodyId],
           payload_json: JSON.stringify({
-            id: "art-readable",
-            current_version_id: "ver-readable-1",
+            id: "cnt-readable",
+            media_kind: "document",
+            title: "我很厉害",
+            body_resource_id: bodyId,
             current_revision: 1,
             word_count: 12,
+            document: {
+              current_version_id: "ver-readable-1",
+              summary: "短文摘要",
+            },
           }),
         },
       ],
@@ -652,9 +672,10 @@ test("R2-bound endpoint routes small text to D1 (readable in v_articles) and bin
   assert.equal(pushRes.status, 200);
 
   const row = await h.dbs[0]
-    .prepare(`SELECT title, summary, word_count, body_markdown FROM v_articles WHERE article_id = ?`)
-    .bind("art-readable")
-    .first<{ title: string; summary: string; word_count: number; body_markdown: string }>();
+    .prepare(`SELECT media_kind, title, summary, word_count, body_markdown FROM v_contents WHERE content_id = ?`)
+    .bind("cnt-readable")
+    .first<{ media_kind: string; title: string; summary: string; word_count: number; body_markdown: string }>();
+  assert.equal(row?.media_kind, "document");
   assert.equal(row?.title, "我很厉害");
   assert.equal(row?.summary, "短文摘要");
   assert.equal(row?.word_count, 12);
@@ -664,4 +685,138 @@ test("R2-bound endpoint routes small text to D1 (readable in v_articles) and bin
   const gotPng = await h.req(`/v1/blobs/${pngId}`, { token: aliceToken });
   assert.equal(gotPng.status, 200);
   assert.deepEqual(new Uint8Array(await gotPng.arrayBuffer()), pngBytes);
+});
+
+test("Supports tag and tag_item push, pull, concurrent membership writes, and tombstones", async (t) => {
+  const h = await createTestHarness(t, { mode: "byod", ownerUserId: "user_alice" });
+  const aliceToken = await h.signToken("user_alice");
+
+  const pushTag = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-tag-create-1",
+          entity_type: "tag",
+          entity_id: "tag_coffee",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({
+            id: "tag_coffee",
+            parent_id: "",
+            name: "Coffee Column",
+            pinned: 1,
+            ordinal: 1,
+            sort_mode: "manual",
+            revision: 1,
+            created_at: 1000,
+            updated_at: 1000,
+            deleted_at: null,
+          }),
+        },
+        {
+          mutation_id: "mut-tag-item-1",
+          entity_type: "tag_item",
+          entity_id: "tag_coffee:draft:art_1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({
+            tag_id: "tag_coffee",
+            item_kind: "draft",
+            item_id: "art_1",
+            ordinal: 1,
+            added_at: 1000,
+            updated_at: 1000,
+            deleted_at: null,
+          }),
+        },
+      ],
+    }),
+  });
+  assert.equal(pushTag.status, 200);
+  const pushTagJson = (await pushTag.json()) as {
+    results: Array<{ status: string; committed_revision?: number }>;
+  };
+  assert.equal(pushTagJson.results[0].status, "applied");
+  assert.equal(pushTagJson.results[1].status, "applied");
+
+  // Second device concurrently adds another item to the same tag with zero conflict.
+  const pushConcurrentItem = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-2",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-tag-item-2",
+          entity_type: "tag_item",
+          entity_id: "tag_coffee:material:mat_1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [],
+          payload_json: JSON.stringify({
+            tag_id: "tag_coffee",
+            item_kind: "material",
+            item_id: "mat_1",
+            ordinal: 2,
+            added_at: 1100,
+            updated_at: 1100,
+            deleted_at: null,
+          }),
+        },
+      ],
+    }),
+  });
+  assert.equal(pushConcurrentItem.status, 200);
+  const pushConcurrentJson = (await pushConcurrentItem.json()) as {
+    results: Array<{ status: string }>;
+  };
+  assert.equal(pushConcurrentJson.results[0].status, "applied");
+
+  // Delete tombstone on tag_item succeeds cleanly.
+  const deleteItem = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    deviceId: "macbook-1",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-tag-item-1-del",
+          entity_type: "tag_item",
+          entity_id: "tag_coffee:draft:art_1",
+          op: "delete",
+          base_revision: 1,
+          deleted_at: 2000,
+          required_resources: [],
+          payload_json: JSON.stringify({
+            tag_id: "tag_coffee",
+            item_kind: "draft",
+            item_id: "art_1",
+            ordinal: 1,
+            added_at: 1000,
+            updated_at: 2000,
+            deleted_at: 2000,
+          }),
+        },
+      ],
+    }),
+  });
+  assert.equal(deleteItem.status, 200);
+
+  const pullRes = await h.req("/v1/sync/pull?cursor=0&limit=50", { token: aliceToken });
+  assert.equal(pullRes.status, 200);
+  const pullJson = (await pullRes.json()) as {
+    changes: Array<{ entity_type: string; entity_id: string; deleted_at: number | null }>;
+  };
+  const byKey = new Map(pullJson.changes.map((c) => [`${c.entity_type}:${c.entity_id}`, c]));
+  assert.equal(byKey.has("tag:tag_coffee"), true);
+  assert.equal(byKey.get("tag_item:tag_coffee:draft:art_1")?.deleted_at, 2000);
+  assert.equal(byKey.get("tag_item:tag_coffee:material:mat_1")?.deleted_at, null);
 });

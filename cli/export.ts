@@ -59,8 +59,7 @@ async function main() {
   );
 
   const blobMap = new Map<string, Buffer>();
-  await mkdir(join(outDir, "articles"), { recursive: true });
-  await mkdir(join(outDir, "materials"), { recursive: true });
+  await mkdir(join(outDir, "contents"), { recursive: true });
   await mkdir(join(outDir, "conversations"), { recursive: true });
   await mkdir(join(outDir, "blobs"), { recursive: true });
 
@@ -72,32 +71,15 @@ async function main() {
 
   await writeFile(join(outDir, "entities.json"), JSON.stringify(entities, null, 2), "utf8");
 
-  const versionsById = new Map<string, Record<string, unknown>>();
-  for (const e of entities) {
-    if (e.entity_type === "article_version") {
-      versionsById.set(
-        (JSON.parse(e.payload_json) as { id?: string }).id ?? e.entity_id,
-        JSON.parse(e.payload_json) as Record<string, unknown>,
-      );
-    }
-  }
-
   for (const e of entities) {
     if (e.deleted_at) continue;
     const payload = JSON.parse(e.payload_json) as Record<string, unknown>;
-    if (e.entity_type === "article_content") {
-      const version = versionsById.get(String(payload.current_version_id ?? ""));
-      const title = String(version?.title ?? e.entity_id);
-      const bodyId = String(version?.body_resource_id ?? "");
-      const body = blobMap.get(bodyId)?.toString("utf8") ?? "";
-      const filename = `${sanitizeFilename(title, e.entity_id)}-${e.entity_id.slice(0, 8)}.md`;
-      await writeFile(join(outDir, "articles", filename), `# ${title}\n\n${body}\n`, "utf8");
-    } else if (e.entity_type === "material_content") {
+    if (e.entity_type === "content") {
       const title = String(payload.title ?? e.entity_id);
       const bodyId = String(payload.body_resource_id ?? "");
       const body = blobMap.get(bodyId)?.toString("utf8") ?? "";
       const filename = `${sanitizeFilename(title, e.entity_id)}-${e.entity_id.slice(0, 8)}.md`;
-      await writeFile(join(outDir, "materials", filename), `# ${title}\n\n${body}\n`, "utf8");
+      await writeFile(join(outDir, "contents", filename), `# ${title}\n\n${body}\n`, "utf8");
     }
   }
 

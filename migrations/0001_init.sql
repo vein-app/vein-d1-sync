@@ -70,58 +70,36 @@ CREATE TABLE IF NOT EXISTS sync_resource_blobs (
 );
 
 -- Read-only inspection views for Cloudflare D1 console readability.
-CREATE VIEW IF NOT EXISTS v_articles AS
+CREATE VIEW IF NOT EXISTS v_contents AS
 SELECT
     c.user_id,
     c.workspace_id,
-    c.entity_id AS article_id,
+    c.entity_id AS content_id,
     c.revision AS content_revision,
-    json_extract(v.payload_json, '$.title') AS title,
-    json_extract(v.payload_json, '$.summary') AS summary,
+    json_extract(c.payload_json, '$.media_kind') AS media_kind,
+    json_extract(c.payload_json, '$.title') AS title,
+    json_extract(c.payload_json, '$.document.summary') AS summary,
     json_extract(c.payload_json, '$.word_count') AS word_count,
     CAST(b.content_blob AS TEXT) AS body_markdown,
-    json_extract(v.payload_json, '$.body_resource_id') AS body_resource_id,
+    json_extract(c.payload_json, '$.body_resource_id') AS body_resource_id,
     c.updated_at,
     c.deleted_at
 FROM sync_entities c
-LEFT JOIN sync_entities v
-    ON v.user_id = c.user_id
-    AND v.workspace_id = c.workspace_id
-    AND v.entity_type = 'article_version'
-    AND v.entity_id = c.entity_id || ':' || CAST(json_extract(c.payload_json, '$.current_revision') AS TEXT)
 LEFT JOIN sync_resource_blobs b
     ON b.user_id = c.user_id
     AND b.workspace_id = c.workspace_id
-    AND b.resource_id = json_extract(v.payload_json, '$.body_resource_id')
-WHERE c.entity_type = 'article_content';
+    AND b.resource_id = json_extract(c.payload_json, '$.body_resource_id')
+WHERE c.entity_type = 'content';
 
-CREATE VIEW IF NOT EXISTS v_materials AS
-SELECT
-    m.user_id,
-    m.workspace_id,
-    m.entity_id AS material_id,
-    m.revision AS content_revision,
-    json_extract(m.payload_json, '$.title') AS title,
-    json_extract(m.payload_json, '$.kind') AS kind,
-    CAST(b.content_blob AS TEXT) AS body_text,
-    m.updated_at,
-    m.deleted_at
-FROM sync_entities m
-LEFT JOIN sync_resource_blobs b
-    ON b.user_id = m.user_id
-    AND b.workspace_id = m.workspace_id
-    AND b.resource_id = json_extract(m.payload_json, '$.body_resource_id')
-WHERE m.entity_type = 'material_content';
-
-CREATE VIEW IF NOT EXISTS v_conversations AS
+CREATE VIEW IF NOT EXISTS v_threads AS
 SELECT
     user_id,
     workspace_id,
-    entity_id AS conversation_id,
+    entity_id AS thread_id,
     revision AS management_revision,
     json_extract(payload_json, '$.title') AS title,
     json_extract(payload_json, '$.management_state') AS management_state,
     updated_at,
     deleted_at
 FROM sync_entities
-WHERE entity_type = 'conversation';
+WHERE entity_type = 'thread';
