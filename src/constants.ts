@@ -1,4 +1,4 @@
-export const SYNC_PROTOCOL_VERSION = 1;
+export const SYNC_PROTOCOL_VERSION = 2;
 export const SYNC_SCHEMA_VERSION = 1;
 
 export const DEFAULT_WORKSPACE_ID = "default";
@@ -8,6 +8,7 @@ export const SYNC_REQUIRED_SCOPE = "sync";
 export const MAX_INLINE_BLOB_BYTES = 512 * 1024; // 512 KiB for free D1-only mode
 export const MAX_R2_BLOB_BYTES = 50 * 1024 * 1024; // 50 MiB per immutable resource
 export const MAX_PUSH_MUTATIONS = 50;
+export const MAX_BLOB_BATCH_SIZE = 200;
 export const DEFAULT_PULL_LIMIT = 200;
 export const MAX_PULL_LIMIT = 500;
 export const PRESIGN_EXPIRES_SECONDS = 300;

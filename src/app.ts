@@ -6,6 +6,7 @@ import {
   DEFAULT_PULL_LIMIT,
   DEFAULT_WORKSPACE_ID,
   DEVICE_ID_PATTERN,
+  MAX_BLOB_BATCH_SIZE,
   MAX_BODY_BYTES,
   MAX_INLINE_BLOB_BYTES,
   MAX_PULL_LIMIT,
@@ -34,6 +35,7 @@ import {
   readResourceDescriptors,
   registerResource,
   resolveBlobStoreCapability,
+  serializeResourceDescriptors,
   sumUserStorageBytes,
   validateMutationInput,
   validateR2ByteSize,
@@ -112,13 +114,17 @@ interface ParsedBlobRef {
   mimeType: string;
 }
 
-async function parseBlobRefBody(request: Request): Promise<ParsedBlobRef | Response> {
-  let body: unknown;
+async function parseJSONBody(request: Request): Promise<unknown | Response> {
   try {
-    body = await request.json();
+    return await request.json();
   } catch {
     return apiError(400, "INVALID_JSON", "Expected JSON request body.");
   }
+}
+
+async function parseBlobRefBody(request: Request): Promise<ParsedBlobRef | Response> {
+  const body = await parseJSONBody(request);
+  if (body instanceof Response) return body;
   const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
   if (
     !rec ||
@@ -320,12 +326,8 @@ export function createSyncApp() {
     const workspaceId = c.get("workspaceId");
     const deviceId = c.get("deviceId");
 
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return apiError(400, "INVALID_JSON", "Expected JSON request body.");
-    }
+    const body = await parseJSONBody(c.req.raw);
+    if (body instanceof Response) return body;
     if (!body || typeof body !== "object" || !Array.isArray((body as { mutations?: unknown }).mutations)) {
       return apiError(400, "INVALID_REQUEST", "mutations array is required.");
     }
@@ -418,18 +420,18 @@ export function createSyncApp() {
   app.post("/v1/blobs/check", async (c) => {
     const principal = c.get("principal");
     const workspaceId = c.get("workspaceId");
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return apiError(400, "INVALID_JSON", "Expected JSON request body.");
-    }
+    const body = await parseJSONBody(c.req.raw);
+    if (body instanceof Response) return body;
     const items =
       body && typeof body === "object" && Array.isArray((body as { resources?: unknown }).resources)
         ? (body as { resources: unknown[] }).resources
         : null;
-    if (!items || items.length > 200) {
-      return apiError(400, "INVALID_REQUEST", "resources array (max 200 items) is required.");
+    if (!items || items.length > MAX_BLOB_BATCH_SIZE) {
+      return apiError(
+        400,
+        "INVALID_REQUEST",
+        `resources array (max ${MAX_BLOB_BATCH_SIZE} items) is required.`,
+      );
     }
 
     const validated: Array<{ resource_id: string; byte_size: number; mime_type: string }> = [];
@@ -492,6 +494,47 @@ export function createSyncApp() {
       inline_resources: inlineResources,
       metadata_only: metadataOnly,
     });
+  });
+
+  app.post("/v1/blobs/descriptors", async (c) => {
+    const principal = c.get("principal");
+    const workspaceId = c.get("workspaceId");
+    const body = await parseJSONBody(c.req.raw);
+    if (body instanceof Response) return body;
+    const rawIds =
+      body &&
+      typeof body === "object" &&
+      Array.isArray((body as { resource_ids?: unknown }).resource_ids)
+        ? (body as { resource_ids: unknown[] }).resource_ids
+        : null;
+    if (!rawIds || rawIds.length > MAX_BLOB_BATCH_SIZE) {
+      return apiError(
+        400,
+        "INVALID_REQUEST",
+        `resource_ids array (max ${MAX_BLOB_BATCH_SIZE} items) is required.`,
+      );
+    }
+
+    const resourceIds: string[] = [];
+    for (const item of rawIds) {
+      if (typeof item !== "string" || !SHA256_HEX_PATTERN.test(item)) {
+        return apiError(
+          400,
+          "INVALID_RESOURCE_ID",
+          "resource_ids entries must be 64-char lowercase SHA-256 hex.",
+        );
+      }
+      resourceIds.push(item);
+    }
+
+    const db = resolveDatabase(c.env, principal);
+    const found = await readResourceDescriptors(
+      db,
+      principal.userId,
+      workspaceId,
+      resourceIds,
+    );
+    return c.json({ descriptors: serializeResourceDescriptors(found) });
   });
 
   app.post("/v1/blobs/presign-put", async (c) => {
@@ -584,12 +627,8 @@ export function createSyncApp() {
   app.post("/v1/blobs/register", async (c) => {
     const principal = c.get("principal");
     const workspaceId = c.get("workspaceId");
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return apiError(400, "INVALID_JSON", "Expected JSON request body.");
-    }
+    const body = await parseJSONBody(c.req.raw);
+    if (body instanceof Response) return body;
     const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
     if (
       !rec ||

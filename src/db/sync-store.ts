@@ -26,6 +26,19 @@ export interface SyncEntityRow {
   revision: number;
   sync_seq: number;
   deleted_at: number | null;
+  required_resources_json: string;
+  payload_json: string;
+  origin_device_id: string;
+  updated_at: number;
+}
+
+export interface PullChange {
+  entity_type: string;
+  entity_id: string;
+  revision: number;
+  sync_seq: number;
+  deleted_at: number | null;
+  required_resources: string[];
   payload_json: string;
   origin_device_id: string;
   updated_at: number;
@@ -62,6 +75,7 @@ export interface PushMutationResult {
     entity_id: string;
     revision: number;
     deleted_at: number | null;
+    required_resources: string[];
     payload_json: string;
     origin_device_id: string;
     updated_at: number;
@@ -135,44 +149,21 @@ export async function ensureWorkspace(
   return rows[0];
 }
 
-function extractReferencedResourceIds(changes: SyncEntityRow[]): string[] {
-  const found = new Set<string>();
-  const shaPattern = /[0-9a-f]{64}/g;
-  for (const row of changes) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(row.payload_json);
-    } catch {
-      continue;
-    }
-    if (!parsed || typeof parsed !== "object") continue;
-    const visit = (value: unknown) => {
-      if (typeof value === "string") {
-        if (SHA256_HEX_PATTERN.test(value)) found.add(value);
-        return;
-      }
-      if (Array.isArray(value)) {
-        for (const item of value) visit(item);
-        return;
-      }
-      if (value && typeof value === "object") {
-        for (const [k, v] of Object.entries(value)) {
-          if (k.includes("resource_id") || k.includes("resources")) {
-            if (typeof v === "string") {
-              const matches = v.match(shaPattern);
-              if (matches) {
-                for (const m of matches) found.add(m);
-              }
-            } else {
-              visit(v);
-            }
-          }
-        }
-      }
-    };
-    visit(parsed);
+function parseRequiredResources(raw: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
   }
-  return [...found];
+  if (!Array.isArray(parsed)) return [];
+  const unique = new Set<string>();
+  for (const item of parsed) {
+    if (typeof item === "string" && SHA256_HEX_PATTERN.test(item)) {
+      unique.add(item);
+    }
+  }
+  return [...unique];
 }
 
 export async function readResourceDescriptors(
@@ -206,16 +197,35 @@ export async function readResourceDescriptors(
   return result;
 }
 
+export interface SerializedResourceDescriptor {
+  resource_id: string;
+  byte_size: number;
+  storage_mode: StorageMode;
+  object_key: string;
+}
+
+export function serializeResourceDescriptors(
+  resourceMap: Map<string, SyncResourceRow>,
+): Record<string, SerializedResourceDescriptor> {
+  const resources: Record<string, SerializedResourceDescriptor> = {};
+  for (const [id, row] of resourceMap.entries()) {
+    resources[id] = {
+      resource_id: row.resource_id,
+      byte_size: row.byte_size,
+      storage_mode: row.storage_mode,
+      object_key: row.object_key,
+    };
+  }
+  return resources;
+}
+
 export type PullOutcome =
   | { kind: "schema_mismatch"; actualSchemaVersion: number }
   | { kind: "cursor_expired"; minValidSeq: number; latestSeq: number }
   | {
       kind: "ok";
-      changes: SyncEntityRow[];
-      resources: Record<
-        string,
-        { byte_size: number; storage_mode: StorageMode; object_key: string }
-      >;
+      changes: PullChange[];
+      resources: Record<string, SerializedResourceDescriptor>;
       nextCursor: number;
       hasMore: boolean;
       latestSeq: number;
@@ -248,7 +258,7 @@ export async function pullChanges(
       .prepare(
         `SELECT
           entity_type, entity_id, revision, sync_seq, deleted_at,
-          payload_json, origin_device_id, updated_at
+          required_resources_json, payload_json, origin_device_id, updated_at
          FROM sync_entities
          WHERE user_id = ?1 AND workspace_id = ?2 AND sync_seq > ?3
          ORDER BY sync_seq ASC
@@ -277,30 +287,37 @@ export async function pullChanges(
 
   const fetched = (results[2].results ?? []) as SyncEntityRow[];
   const hasMore = fetched.length > limit;
-  const changes = hasMore ? fetched.slice(0, limit) : fetched;
+  const rawChanges = hasMore ? fetched.slice(0, limit) : fetched;
+  const changes: PullChange[] = rawChanges.map((row) => ({
+    entity_type: row.entity_type,
+    entity_id: row.entity_id,
+    revision: row.revision,
+    sync_seq: row.sync_seq,
+    deleted_at: row.deleted_at,
+    required_resources: parseRequiredResources(row.required_resources_json),
+    payload_json: row.payload_json,
+    origin_device_id: row.origin_device_id,
+    updated_at: row.updated_at,
+  }));
   const nextCursor =
     changes.length > 0
       ? changes[changes.length - 1].sync_seq
       : Math.max(cursor, workspace.latest_seq);
 
-  const referencedIds = extractReferencedResourceIds(changes);
+  const referencedSet = new Set<string>();
+  for (const change of changes) {
+    if (change.deleted_at !== null) continue;
+    for (const resourceId of change.required_resources) {
+      referencedSet.add(resourceId);
+    }
+  }
   const resourceMap = await readResourceDescriptors(
     db,
     userId,
     workspaceId,
-    referencedIds,
+    [...referencedSet],
   );
-  const resources: Record<
-    string,
-    { byte_size: number; storage_mode: StorageMode; object_key: string }
-  > = {};
-  for (const [id, row] of resourceMap.entries()) {
-    resources[id] = {
-      byte_size: row.byte_size,
-      storage_mode: row.storage_mode,
-      object_key: row.object_key,
-    };
-  }
+  const resources = serializeResourceDescriptors(resourceMap);
 
   return {
     kind: "ok",
@@ -327,23 +344,24 @@ export async function pushSingleMutation(
       ? (mutation.deleted_at ?? effectiveUpdatedAt)
       : mutation.deleted_at;
 
+  const requiredResourcesJson = JSON.stringify(mutation.required_resources);
   const conditionalWrite =
     mutation.base_revision === 0
       ? db
           .prepare(
             `INSERT OR IGNORE INTO sync_entities (
               user_id, workspace_id, entity_type, entity_id,
-              revision, sync_seq, deleted_at, payload_json,
+              revision, sync_seq, deleted_at, required_resources_json, payload_json,
               origin_device_id, last_mutation_id, updated_at
             )
             SELECT
               ?1, ?2, ?3, ?4,
               1,
               (SELECT latest_seq FROM sync_workspaces WHERE user_id = ?1 AND workspace_id = ?2),
-              ?5, ?6, ?7, ?8, ?9
+              ?5, ?6, ?7, ?8, ?9, ?10
             WHERE NOT EXISTS (
               SELECT 1 FROM sync_mutations
-              WHERE user_id = ?1 AND workspace_id = ?2 AND mutation_id = ?8
+              WHERE user_id = ?1 AND workspace_id = ?2 AND mutation_id = ?9
             )`,
           )
           .bind(
@@ -352,6 +370,7 @@ export async function pushSingleMutation(
             mutation.entity_type,
             mutation.entity_id,
             effectiveDeletedAt,
+            requiredResourcesJson,
             mutation.payload_json,
             deviceId,
             mutation.mutation_id,
@@ -364,19 +383,20 @@ export async function pushSingleMutation(
                revision = revision + 1,
                sync_seq = (SELECT latest_seq FROM sync_workspaces WHERE user_id = ?1 AND workspace_id = ?2),
                deleted_at = ?5,
-               payload_json = ?6,
-               origin_device_id = ?7,
-               last_mutation_id = ?8,
-               updated_at = ?9
+               required_resources_json = ?6,
+               payload_json = ?7,
+               origin_device_id = ?8,
+               last_mutation_id = ?9,
+               updated_at = ?10
              WHERE
                user_id = ?1
                AND workspace_id = ?2
                AND entity_type = ?3
                AND entity_id = ?4
-               AND revision = ?10
+               AND revision = ?11
                AND NOT EXISTS (
                  SELECT 1 FROM sync_mutations
-                 WHERE user_id = ?1 AND workspace_id = ?2 AND mutation_id = ?8
+                 WHERE user_id = ?1 AND workspace_id = ?2 AND mutation_id = ?9
                )`,
           )
           .bind(
@@ -385,6 +405,7 @@ export async function pushSingleMutation(
             mutation.entity_type,
             mutation.entity_id,
             effectiveDeletedAt,
+            requiredResourcesJson,
             mutation.payload_json,
             deviceId,
             mutation.mutation_id,
@@ -423,6 +444,7 @@ export async function pushSingleMutation(
             'entity_id', entity_id,
             'revision', revision,
             'deleted_at', deleted_at,
+            'required_resources', json(required_resources_json),
             'payload_json', payload_json,
             'origin_device_id', origin_device_id,
             'updated_at', updated_at
@@ -471,6 +493,7 @@ export async function pushSingleMutation(
     entity_id?: string;
     revision?: number;
     deleted_at?: number | null;
+    required_resources?: unknown;
     payload_json?: string;
     origin_device_id?: string;
     updated_at?: number;
@@ -486,6 +509,12 @@ export async function pushSingleMutation(
     };
   }
 
+  const serverRequiredResources = Array.isArray(parsed.required_resources)
+    ? parsed.required_resources.filter(
+        (id): id is string => typeof id === "string" && SHA256_HEX_PATTERN.test(id),
+      )
+    : [];
+
   return {
     mutation_id: mutation.mutation_id,
     status: "conflict",
@@ -498,6 +527,7 @@ export async function pushSingleMutation(
           entity_id: parsed.entity_id ?? mutation.entity_id,
           revision: parsed.revision ?? 0,
           deleted_at: parsed.deleted_at ?? null,
+          required_resources: serverRequiredResources,
           payload_json: parsed.payload_json ?? "{}",
           origin_device_id: parsed.origin_device_id ?? "",
           updated_at: parsed.updated_at ?? 0,
@@ -646,7 +676,7 @@ export function validateMutationInput(raw: unknown): PushMutationInput | string 
   ) {
     return "deleted_at must be an integer timestamp or null.";
   }
-  const requiredResources: string[] = [];
+  const requiredSet = new Set<string>();
   if (m.required_resources !== undefined) {
     if (!Array.isArray(m.required_resources)) {
       return "required_resources must be an array of SHA-256 hex strings.";
@@ -655,9 +685,10 @@ export function validateMutationInput(raw: unknown): PushMutationInput | string 
       if (typeof r !== "string" || !SHA256_HEX_PATTERN.test(r)) {
         return "Invalid resource_id in required_resources.";
       }
-      requiredResources.push(r);
+      requiredSet.add(r);
     }
   }
+  const requiredResources = [...requiredSet].sort();
   if (typeof m.payload_json !== "string") {
     return "payload_json must be a JSON string.";
   }

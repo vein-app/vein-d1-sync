@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS sync_entities (
     revision INTEGER NOT NULL,
     sync_seq INTEGER NOT NULL,
     deleted_at INTEGER,
+    required_resources_json TEXT NOT NULL DEFAULT '[]',
     payload_json TEXT NOT NULL,
     origin_device_id TEXT NOT NULL,
     last_mutation_id TEXT NOT NULL,

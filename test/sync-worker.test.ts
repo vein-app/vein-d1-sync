@@ -113,7 +113,9 @@ async function createTestHarness(
   ) => {
     const headers = new Headers(init.headers);
     if (init.token) headers.set("authorization", `Bearer ${init.token}`);
-    headers.set("x-vein-sync-protocol", String(SYNC_PROTOCOL_VERSION));
+    if (!headers.has("x-vein-sync-protocol")) {
+      headers.set("x-vein-sync-protocol", String(SYNC_PROTOCOL_VERSION));
+    }
     headers.set("x-vein-device-id", init.deviceId ?? "macbook-1");
     headers.set("x-vein-workspace-id", init.workspaceId ?? "default");
     return app.request(`${origin}${path}`, { ...init, headers }, env);
@@ -819,4 +821,189 @@ test("Supports tag and tag_item push, pull, concurrent membership writes, and to
   assert.equal(byKey.has("tag:tag_coffee"), true);
   assert.equal(byKey.get("tag_item:tag_coffee:draft:art_1")?.deleted_at, 2000);
   assert.equal(byKey.get("tag_item:tag_coffee:material:mat_1")?.deleted_at, null);
+});
+
+test("Pull persists and returns required_resources for nested media, extracted text, and embedded Markdown images", async (t) => {
+  const h = await createTestHarness(t, { mode: "official" });
+  const r2Objects = new Map<string, Uint8Array>();
+  h.env.BLOBS = {
+    async put(key: string, value: ArrayBuffer | Uint8Array) {
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      r2Objects.set(key, bytes);
+      return { key, size: bytes.byteLength };
+    },
+    async get(key: string) {
+      const found = r2Objects.get(key);
+      if (!found) return null;
+      return { body: new Response(found).body, size: found.byteLength };
+    },
+    async head(key: string) {
+      const found = r2Objects.get(key);
+      if (!found) return null;
+      return { key, size: found.byteLength };
+    },
+  } as unknown as Env["BLOBS"];
+
+  const aliceToken = await h.signToken("user_alice");
+  const bobToken = await h.signToken("user_bob");
+
+  // 1. Legacy protocol v1 is rejected with 426 SCHEMA_MISMATCH.
+  const v1Res = await h.req("/v1/sync/handshake", {
+    token: aliceToken,
+    headers: { "x-vein-sync-protocol": "1" },
+  });
+  assert.equal(v1Res.status, 426);
+
+  // 2. Upload media image, PDF + extracted text, and an indirect embedded Markdown image.
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const pngId = sha256(pngBytes);
+  const embeddedBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]);
+  const embeddedId = sha256(embeddedBytes);
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+  const pdfId = sha256(pdfBytes);
+  const extractedText = "Extracted PDF text for search";
+  const extractedTextId = sha256(extractedText);
+  const docBody = `# Illustrated Note\n\n![cover](impact-asset://${embeddedId})\n`;
+  const docBodyId = sha256(docBody);
+
+  for (const [id, contentType, body] of [
+    [pngId, "image/png", pngBytes],
+    [embeddedId, "image/png", embeddedBytes],
+    [pdfId, "application/pdf", pdfBytes],
+    [extractedTextId, "text/plain", extractedText],
+    [docBodyId, "text/markdown", docBody],
+  ] as const) {
+    const put = await h.req(`/v1/blobs/${id}`, {
+      method: "PUT",
+      token: aliceToken,
+      headers: { "content-type": contentType },
+      body,
+    });
+    assert.equal(put.status, 200);
+  }
+
+  // 3. Push image content (nested media.resource_id), PDF content (nested media.resource_id + text_resource_id),
+  //    and document content whose required_resources includes embeddedId (not present anywhere in payload_json).
+  const push = await h.req("/v1/sync/push", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      mutations: [
+        {
+          mutation_id: "mut-img-content-1",
+          entity_type: "content",
+          entity_id: "cnt-img-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [pngId, pngId],
+          payload_json: JSON.stringify({
+            id: "cnt-img-1",
+            media_kind: "image",
+            title: "Morning Market",
+            body_resource_id: "",
+            media: {
+              resource_id: pngId,
+              mime: "image/png",
+              size: pngBytes.byteLength,
+              text_resource_id: "",
+            },
+          }),
+        },
+        {
+          mutation_id: "mut-pdf-content-1",
+          entity_type: "content",
+          entity_id: "cnt-pdf-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [pdfId, extractedTextId],
+          payload_json: JSON.stringify({
+            id: "cnt-pdf-1",
+            media_kind: "file",
+            title: "Interview.pdf",
+            body_resource_id: "",
+            media: {
+              resource_id: pdfId,
+              mime: "application/pdf",
+              size: pdfBytes.byteLength,
+              text_resource_id: extractedTextId,
+            },
+          }),
+        },
+        {
+          mutation_id: "mut-doc-embedded-1",
+          entity_type: "content",
+          entity_id: "cnt-doc-1",
+          op: "upsert",
+          base_revision: 0,
+          required_resources: [docBodyId, embeddedId],
+          payload_json: JSON.stringify({
+            id: "cnt-doc-1",
+            media_kind: "document",
+            title: "Illustrated Note",
+            body_resource_id: docBodyId,
+            document: { current_version_id: "ver-1", summary: "" },
+          }),
+        },
+      ],
+    }),
+  });
+  assert.equal(push.status, 200);
+
+  // 4. Pull returns exact required_resources on every change and resolves ALL 5 descriptors in page.resources.
+  const pull = await h.req("/v1/sync/pull?cursor=0&limit=50", { token: aliceToken });
+  assert.equal(pull.status, 200);
+  const pullJson = (await pull.json()) as {
+    changes: Array<{ entity_id: string; required_resources: string[] }>;
+    resources: Record<string, { resource_id: string; storage_mode: string; object_key: string }>;
+  };
+  const byId = new Map(pullJson.changes.map((c) => [c.entity_id, c]));
+  assert.deepEqual(byId.get("cnt-img-1")?.required_resources, [pngId]);
+  assert.deepEqual(
+    byId.get("cnt-pdf-1")?.required_resources,
+    [pdfId, extractedTextId].sort(),
+  );
+  assert.deepEqual(
+    byId.get("cnt-doc-1")?.required_resources,
+    [docBodyId, embeddedId].sort(),
+  );
+  assert.equal(pullJson.resources[pngId]?.storage_mode, "vein_r2");
+  assert.equal(pullJson.resources[embeddedId]?.storage_mode, "vein_r2");
+  assert.equal(pullJson.resources[pdfId]?.storage_mode, "vein_r2");
+  assert.equal(pullJson.resources[extractedTextId]?.storage_mode, "d1_inline");
+  assert.equal(pullJson.resources[docBodyId]?.storage_mode, "d1_inline");
+
+  // 5. POST /v1/blobs/descriptors returns owned descriptors, omits unknown IDs, enforces tenant isolation & validation.
+  const missingId = sha256("never-uploaded");
+  const descRes = await h.req("/v1/blobs/descriptors", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ resource_ids: [pngId, extractedTextId, missingId] }),
+  });
+  assert.equal(descRes.status, 200);
+  const descJson = (await descRes.json()) as {
+    descriptors: Record<string, { resource_id: string; storage_mode: string; object_key: string }>;
+  };
+  assert.equal(descJson.descriptors[pngId]?.storage_mode, "vein_r2");
+  assert.equal(descJson.descriptors[extractedTextId]?.storage_mode, "d1_inline");
+  assert.equal(descJson.descriptors[missingId], undefined);
+
+  const bobDescRes = await h.req("/v1/blobs/descriptors", {
+    method: "POST",
+    token: bobToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ resource_ids: [pngId] }),
+  });
+  assert.equal(bobDescRes.status, 200);
+  const bobDescJson = (await bobDescRes.json()) as { descriptors: Record<string, unknown> };
+  assert.deepEqual(bobDescJson.descriptors, {});
+
+  const invalidDescRes = await h.req("/v1/blobs/descriptors", {
+    method: "POST",
+    token: aliceToken,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ resource_ids: ["not-a-sha256"] }),
+  });
+  assert.equal(invalidDescRes.status, 400);
 });
