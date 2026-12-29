@@ -25,4 +25,10 @@ Then sign in to your Vein account and open **Vein → Settings → Cloud service
 npm run export -- vein-sync --remote
 ```
 
-Full documentation: [https://vein.angoren.com/docs/#sync-worker](https://vein.angoren.com/docs/#sync-worker)
+Full documentation: [Self-Hosting Sync Docs (EN)](https://vein.angoren.com/docs/#sync-worker) · [自建云同步文档（中文）](https://vein.angoren.com/zh/docs/#sync-worker)
+
+## Related Repositories
+
+- [**vein-app/vein**](https://github.com/vein-app/vein) — Vein desktop app for Apple silicon Macs (`.dmg` releases and issue tracker)
+- [**vein-app/vein-image-host**](https://github.com/vein-app/vein-image-host) — Self-hosted Cloudflare R2 image hosting Worker for Vein
+- [**Vein Website**](https://vein.angoren.com/) · [**Philosophy**](https://vein.angoren.com/philosophy/) · [**Security Policy**](https://github.com/vein-app/.github/blob/main/SECURITY.md)
